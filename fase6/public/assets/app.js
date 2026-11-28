@@ -694,8 +694,11 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
     }
     async function start() {
       try {
-        const response = await fetch('/data/passes.json', {cache:'no-store'});
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        let response = await fetch('/api/dataset', {cache:'no-store'});
+        if (!response.ok) {
+          response = await fetch('/data/passes.json', {cache:'no-store'});
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        }
         data = await response.json();
         if (!data.locations?.length || !data.satellites?.length) throw new Error('O arquivo não tem localidades ou satélites.');
         const select = byId('locationSelect');
@@ -812,7 +815,11 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
         const ageHours = (Date.now() - new Date(data.generated_at_utc).getTime()) / 3600000;
         if (ageHours > 24) {
           byId('warning').style.display = 'block';
-          byId('warning').textContent = 'Atenção: os resultados iniciais foram gerados há mais de 24 horas. Atualize os dados orbitais no terminal.';
+          byId('warning').textContent = data.warning || 'Atenção: os resultados iniciais foram gerados há mais de 24 horas e estão em modo de contingência.';
+        }
+        if (data.data_delivery === 'build_snapshot_stale' && !byId('warning').textContent) {
+          byId('warning').style.display = 'block';
+          byId('warning').textContent = data.warning || 'Atenção: a fonte orbital está indisponível; usando o último dataset publicado.';
         }
         if (data.warnings?.length) {
           byId('warning').style.display = 'block';

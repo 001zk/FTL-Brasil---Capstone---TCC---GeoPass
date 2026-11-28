@@ -54,7 +54,9 @@ A Fase 6 inclui:
 
 - indicação da época, idade, origem e estado dos elementos orbitais;
 
-- atualização manual dos elementos orbitais e fallback para snapshot de build;
+- atualização automática do dataset completo em runtime pela CelesTrak, com cache de 15 minutos;
+
+- fallback claramente identificado para o último snapshot de build quando a CelesTrak falhar;
 
 - bloqueio de posição e trilha quando os elementos ultrapassam 72 horas de idade;
 
@@ -128,6 +130,8 @@ Para atualizar o dataset orbital:
 python scripts/build_dataset.py --refresh
 ```
 
+Na interface publicada, o mapa consulta automaticamente `GET /api/dataset` antes de usar o arquivo estático. Portanto, um novo push no Git atualiza o código e o snapshot de contingência, mas não é necessário para renovar os elementos orbitais: a função Flask consulta a CelesTrak em runtime. Se a fonte externa estiver indisponível, a resposta informa `data_delivery: "build_snapshot_stale"` e a interface exibe uma mensagem de contingência.
+
 ## Testes e validação
 
 Na Fase 6, os principais comandos são:
@@ -142,7 +146,7 @@ python scripts/verify_live_parity.py
 python scripts/vercel_build.py
 ```
 
-A validação final executou 40 testes Python, testes de trajetória, antimeridiano, frescor dos elementos OMM, paridade satellite.js/Skyfield, build e smoke test do entrypoint Vercel. As seis abas — Mapa, Passagens, Rastreador, Ao Vivo, ESP32 e Metodologia — foram percorridas em Chromium. As camadas OpenStreetMap e Esri foram verificadas no Mapa e no Ao Vivo.
+A validação final executou 43 testes Python, testes de trajetória, antimeridiano, frescor dos elementos OMM, paridade satellite.js/Skyfield, build e smoke test do entrypoint Vercel. As seis abas — Mapa, Passagens, Rastreador, Ao Vivo, ESP32 e Metodologia — foram percorridas em Chromium. As camadas OpenStreetMap e Esri foram verificadas no Mapa e no Ao Vivo.
 
 Consulte o [relatório de auditoria da Fase 6](fase6/RELATORIO_AUDITORIA_FASE6.md) para os resultados detalhados.
 
@@ -154,9 +158,11 @@ A pasta `fase6/` contém:
 
 - `api/index.py`, que exporta `server.app`;
 
-- `scripts/vercel_build.py`, que gera o dataset e a saída estática;
+- `scripts/vercel_build.py`, que gera o snapshot inicial e a saída estática;
 
-- snapshot local para contingência quando uma fonte externa não estiver disponível.
+- `server.py`, que recalcula o dataset completo sob demanda e mantém cache em memória por 15 minutos;
+
+- snapshot local para contingência quando uma fonte externa não estiver disponível. O cálculo real medido localmente levou 8,7 s, gerou 18 satélites, 160 passagens e uma resposta de aproximadamente 1,07 MB; o cache evita repetir esse custo durante 15 minutos na mesma instância.
 
 A estrutura foi validada localmente em uma cópia limpa, incluindo instalação das dependências, build, importação do entrypoint e smoke test de `/` e `/api/live/omm`. A publicação remota ainda precisa ser executada e validada na conta Vercel do responsável.
 

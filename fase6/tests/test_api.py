@@ -12,6 +12,7 @@ import server
 class GeoPassApiTests(unittest.TestCase):
     def setUp(self):
         server._pass_cache.clear()
+        server._dataset_cache = None
         self.client = server.app.test_client()
 
     def test_rejects_invalid_coordinates(self):
@@ -137,6 +138,45 @@ class GeoPassApiTests(unittest.TestCase):
         self.assertEqual(payload['satellite']['norad_id'], '25544')
         self.assertIn(payload['delivery'], {'build_snapshot', 'live', 'build_snapshot_stale'})
         self.assertIn('s-maxage=', response.headers.get('Cache-Control', ''))
+
+    def test_dataset_endpoint_refreshes_from_source_and_marks_live(self):
+        dataset = {
+            'generated_at_utc': '2026-11-28T15:00:00Z',
+            'locations': [{'id': 'sp', 'name': 'São Paulo', 'latitude': -23.5, 'longitude': -46.6}],
+            'satellites': [{'id': '25544', 'name': 'ISS (ZARYA)', 'epoch_utc': '2026-11-28T14:00:00Z'}],
+            'passes': [], 'tracks': [], 'warnings': [],
+        }
+        with patch.object(server, 'build', return_value=dataset) as build_mock:
+            response = self.client.get('/api/dataset')
+            cached = self.client.get('/api/dataset')
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()['data_delivery'], 'live')
+        self.assertIn('source_fetched_at_utc', response.get_json())
+        self.assertEqual(cached.get_json()['generated_at_utc'], dataset['generated_at_utc'])
+        build_mock.assert_called_once_with(refresh=True)
+
+    def test_dataset_endpoint_uses_stale_snapshot_when_source_fails(self):
+        fallback = {
+            'generated_at_utc': '2026-11-19T02:39:00Z',
+            'locations': [{'id': 'sp'}],
+            'satellites': [{'id': '25544'}],
+            'passes': [], 'tracks': [],
+            'data_delivery': 'build_snapshot_stale',
+            'warning': 'A CelesTrak não respondeu; exibindo o último dataset publicado.',
+        }
+        with patch.object(server, 'build', side_effect=RuntimeError('CelesTrak indisponível')), \
+             patch.object(server, '_read_dataset_fallback', return_value={**fallback}):
+            response = self.client.get('/api/dataset?refresh=1')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['data_delivery'], 'build_snapshot_stale')
+        self.assertIn('warning', response.get_json())
+
+    def test_dataset_endpoint_returns_503_without_source_or_snapshot(self):
+        with patch.object(server, 'build', side_effect=RuntimeError('CelesTrak indisponível')), \
+             patch.object(server, '_read_dataset_fallback', side_effect=RuntimeError('sem snapshot')):
+            response = self.client.get('/api/dataset?refresh=1')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()['code'], 'dataset_unavailable')
 
     def test_live_view_assets_are_served(self):
         home = self.client.get('/')

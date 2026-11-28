@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from scripts.build_dataset import (
     CACHE_PATH,
     DATA_DIR,
+    build,
     compute_passes,
     fetch_omm,
     read_config,
@@ -39,6 +40,8 @@ app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 _geocode_lock = threading.Lock()
 _last_geocode_request = 0.0
 _pass_cache: dict[str, tuple[float, dict]] = {}
+_dataset_cache: tuple[float, dict] | None = None
+DATASET_CACHE_TTL_SECONDS = 15 * 60
 
 
 @app.errorhandler(413)
@@ -273,6 +276,54 @@ def live_omm():
     except Exception as exc:
         app.logger.exception("Falha ao obter elementos OMM ao vivo")
         return jsonify({"error": "Elementos orbitais indisponíveis no momento.", "code": "live_omm_error"}), 502
+
+
+def _read_dataset_fallback() -> dict:
+    """Lê o último dataset publicado quando a CelesTrak está indisponível."""
+    candidates = (DATA_DIR / "passes.json", ROOT / "public" / "data" / "passes.json")
+    for path in candidates:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(value, dict) and value.get("locations") and value.get("satellites"):
+                value = dict(value)
+                value["data_delivery"] = "build_snapshot_stale"
+                value["warning"] = "A CelesTrak não respondeu; exibindo o último dataset publicado."
+                return value
+        except (OSError, json.JSONDecodeError, TypeError):
+            continue
+    raise RuntimeError("Não há dataset publicado para usar como fallback.")
+
+
+@app.get("/api/dataset")
+def dataset():
+    """Calcula um dataset novo sem depender de um commit para atualizar a órbita.
+
+    O resultado fica apenas em memória por 15 minutos. Em Vercel, instâncias novas
+    baixam novamente os OMM da CelesTrak; se a fonte falhar, o último dataset
+    publicado continua disponível e é marcado como contingência.
+    """
+    global _dataset_cache
+    now = time.monotonic()
+    force_refresh = request.args.get("refresh") == "1"
+    if _dataset_cache and not force_refresh and now - _dataset_cache[0] < DATASET_CACHE_TTL_SECONDS:
+        response = jsonify(_dataset_cache[1])
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    try:
+        result = build(refresh=True)
+        result = dict(result)
+        result["data_delivery"] = "live"
+        result["source_fetched_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        _dataset_cache = (now, result)
+    except Exception as exc:
+        app.logger.warning("Dataset dinâmico indisponível: %s", exc)
+        try:
+            result = _read_dataset_fallback()
+        except RuntimeError:
+            return jsonify({"error": "Dados orbitais indisponíveis no momento.", "code": "dataset_unavailable"}), 503
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 @app.get("/")
 def home():
