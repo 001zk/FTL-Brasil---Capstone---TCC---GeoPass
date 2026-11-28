@@ -661,6 +661,34 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
         setBusy(false, `Não consegui calcular: ${error.message}`);
       }
     }
+    async function parseJsonResponse(response) {
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.toLowerCase().includes('json')) {
+        const text = await response.text();
+        throw new Error(`A API retornou ${response.status} em formato não-JSON.`);
+      }
+      return response.json();
+    }
+    async function searchNominatimFallback(query) {
+      const params = new URLSearchParams({
+        q: query,
+        format: 'jsonv2',
+        addressdetails: '1',
+        limit: '5',
+        'accept-language': 'pt-BR,pt,en',
+      });
+      const response = await fetch(`https://nominatim.openstreetmap.org/search?${params.toString()}`, {
+        headers: {'Accept':'application/json'},
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const rows = await parseJsonResponse(response);
+      return rows.map(row => ({
+        name: String(row.display_name || query).slice(0, 240),
+        latitude: Number(row.lat),
+        longitude: Number(row.lon),
+        timezone: null,
+      })).filter(row => Number.isFinite(row.latitude) && Number.isFinite(row.longitude));
+    }
     async function searchCity(event) {
       event.preventDefault();
       const query = byId('cityQuery').value.trim();
@@ -673,7 +701,7 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
         const response = await fetch('/api/geocode', {
           method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({query})
         });
-        const result = await response.json();
+        const result = await parseJsonResponse(response);
         if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
         const results = result.results || [];
         const select = byId('searchResults');
@@ -688,8 +716,23 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
         byId('useSearchResult').disabled = false;
         setBusy(false, `${results.length} resultado(s). Escolha um e clique em “Calcular neste local”.`);
       } catch (error) {
-        byId('searchResults').innerHTML = '<option value="">Busca indisponível</option>';
-        setBusy(false, `Busca falhou: ${error.message}`);
+        try {
+          const results = await searchNominatimFallback(query);
+          const select = byId('searchResults');
+          if (!results.length) {
+            select.innerHTML = '<option value="">Nenhum resultado; tente nome + estado/país</option>';
+            setBusy(false, 'Nenhum local encontrado.');
+            return;
+          }
+          select.innerHTML = results.map((item,index) => `<option value="${index}">${safe(item.name)}</option>`).join('');
+          select.disabled = false;
+          window.geoPassSearchResults = results;
+          byId('useSearchResult').disabled = false;
+          setBusy(false, `${results.length} resultado(s). Busca em modo de contingência.`);
+        } catch (fallbackError) {
+          byId('searchResults').innerHTML = '<option value="">Busca indisponível</option>';
+          setBusy(false, 'Busca indisponível no momento. Tente nome + estado/país.');
+        }
       }
     }
     async function start() {
