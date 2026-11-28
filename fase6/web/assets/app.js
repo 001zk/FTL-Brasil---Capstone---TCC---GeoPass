@@ -648,7 +648,7 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
           method:'POST', headers:{'Content-Type':'application/json'},
           body:JSON.stringify({name:location.name, latitude:location.latitude, longitude:location.longitude, timezone:zone, satellite_ids:ids})
         });
-        const result = await response.json();
+        const result = await parseJsonResponse(response);
         if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
         customLocation = {...result.location, timezone:byId('timeZoneSelect').value};
         customPasses = result;
@@ -658,7 +658,7 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
       } catch (error) {
         customPasses = null;
         render();
-        setBusy(false, `Não consegui calcular: ${error.message}`);
+        setBusy(false, `Não consegui calcular nesta implantação. Verifique a API /api/passes e tente novamente.`);
       }
     }
     async function parseJsonResponse(response) {
