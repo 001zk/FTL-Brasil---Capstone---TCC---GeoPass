@@ -164,7 +164,7 @@ A pasta `fase6/` contém:
 
 - snapshot local para contingência quando uma fonte externa não estiver disponível. O cálculo real medido localmente levou 8,7 s, gerou 18 satélites, 160 passagens e uma resposta de aproximadamente 1,07 MB; o cache evita repetir esse custo durante 15 minutos na mesma instância.
 
-A estrutura foi validada localmente em uma cópia limpa, incluindo instalação das dependências, build, importação do entrypoint e smoke test de `/` e `/api/live/omm`. A publicação remota ainda precisa ser executada e validada na conta Vercel do responsável.
+A estrutura foi validada localmente em uma cópia limpa, incluindo instalação das dependências, build, importação do entrypoint e smoke test de `/` e `/api/live/omm`. 
 
 ## Limites do protótipo
 
