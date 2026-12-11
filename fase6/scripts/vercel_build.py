@@ -37,7 +37,23 @@ def main() -> int:
     (public_data_dir / "passes.json").write_text(encoded, encoding="utf-8")
 
     records, source = fetch_omm(read_config(), refresh=False)
-    snapshot = build_snapshot(records, source, __import__('datetime').datetime.now(__import__('datetime').timezone.utc))
+    # fetched_at honesto: cache/snapshot antigo não ganha data de obtenção nova.
+    import datetime as _dt, json as _json
+    fetched = _dt.datetime.now(_dt.timezone.utc)
+    if str(source).startswith(('cache local', 'snapshot anterior')):
+        try:
+            prev = _json.loads((DATA_DIR / 'live_omm_snapshot.json').read_text(encoding='utf-8'))
+            fetched = _dt.datetime.fromisoformat(str(prev['fetched_at_utc']).replace('Z', '+00:00'))
+        except Exception:
+            # Sem fetched anterior confiável: usa a época como limite honesto,
+            # nunca a hora do build sobre elementos antigos.
+            try:
+                iss = next(r for r in records if str(r.get('NORAD_CAT_ID')) == '25544')
+                fetched = _dt.datetime.fromisoformat(str(iss['EPOCH']).replace('Z', '+00:00'))
+                if fetched.tzinfo is None: fetched = fetched.replace(tzinfo=_dt.timezone.utc)
+            except Exception:
+                pass
+    snapshot = build_snapshot(records, source, fetched)
     if snapshot is None:
         raise RuntimeError('O build não encontrou um registro OMM válido da ISS (NORAD 25544).')
     (DATA_DIR / 'live_omm_snapshot.json').write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding='utf-8')

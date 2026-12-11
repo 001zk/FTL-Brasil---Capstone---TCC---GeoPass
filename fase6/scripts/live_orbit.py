@@ -17,7 +17,9 @@ SOURCE_BASE_URL = "https://celestrak.org/NORAD/elements/gp.php"
 SOURCE_URL = f"{SOURCE_BASE_URL}?{urlencode({'CATNR': NORAD_ID, 'FORMAT': 'CSV'})}"
 USER_AGENT = "GeoPass-Student-Prototype/1.0 (educational project)"
 CACHE_TTL_SECONDS = 6 * 60 * 60
-STALE_FALLBACK_TTL_SECONDS = 6 * 60 * 60
+STALE_FALLBACK_TTL_SECONDS = 300
+EPOCH_MAX_AGE_SECONDS = 72 * 3600
+EPOCH_FUTURE_TOLERANCE_SECONDS = 300
 REQUEST_TIMEOUT_SECONDS = 12
 REQUIRED_NUMERIC_FIELDS = (
     "MEAN_MOTION",
@@ -55,6 +57,20 @@ def parse_utc(value: str) -> datetime:
 def format_utc(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
+
+def epoch_age_seconds(epoch_utc, now):
+    return (now - parse_utc(epoch_utc)).total_seconds()
+
+def epoch_is_usable(epoch_utc, now):
+    try: age = epoch_age_seconds(epoch_utc, now)
+    except Exception: return False
+    return -EPOCH_FUTURE_TOLERANCE_SECONDS <= age <= EPOCH_MAX_AGE_SECONDS
+
+def ttl_capped_by_epoch(ttl, epoch_utc, now):
+    try: remaining = EPOCH_MAX_AGE_SECONDS - epoch_age_seconds(epoch_utc, now)
+    except Exception: return 0
+    # int() trunca em direção a zero: nunca arredonda a validade para cima.
+    return max(0, min(int(ttl), int(remaining)))
 
 def validate_omm_record(record: object) -> dict:
     if not isinstance(record, dict):
@@ -157,8 +173,11 @@ def fetch_live_omm(now: datetime | None = None, *, opener=None, gate=None,
     if record is None:
         raise LiveOmmUnavailable("A resposta OMM não contém a ISS (NORAD 25544).",
                                  error_class="invalid_payload")
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if not epoch_is_usable(record.get("EPOCH", ""), current):
+        raise LiveOmmUnavailable("Elementos recebidos com época antiga, futura ou inválida; rejeitados sem substituir o snapshot.", error_class="invalid_payload")
     try:
-        return make_omm_payload(record, source=SOURCE_NAME, fetched_at_utc=now or datetime.now(timezone.utc), delivery="live")
+        return make_omm_payload(record, source=SOURCE_NAME, fetched_at_utc=current, delivery="live")
     except ValueError as exc:
         raise LiveOmmUnavailable("O registro recebido da CelesTrak falhou na validação OMM.",
                                  error_class="invalid_payload") from exc
@@ -183,19 +202,23 @@ def get_live_omm(
             snapshot_age = (current - parse_utc(snapshot["fetched_at_utc"])).total_seconds()
         except (TypeError, ValueError):
             snapshot_age = None
-        if snapshot_age is not None and snapshot_age >= 0:
+        # Só semeia o gate se a época é utilizável: snapshot antigo recarimbado
+        # não pode bloquear a transferência que traria elementos recentes.
+        if snapshot_age is not None and snapshot_age >= 0 and epoch_is_usable(snapshot.get("epoch_utc",""), current):
             gate.seed(key, last_success_utc=parse_utc(snapshot["fetched_at_utc"]))
+    epoch_usable = snapshot is not None and epoch_is_usable(snapshot.get("epoch_utc",""), current)
     # refresh=1 não ignora o ciclo de 2 h do provedor.
-    if snapshot is not None and snapshot_age is not None and 0 <= snapshot_age < 2 * 3600:
+    # Época >72h/futura/inválida nunca é servida como atual: força tentativa runtime sob gate.
+    if epoch_usable and snapshot_age is not None and 0 <= snapshot_age < 2 * 3600:
         cached = dict(snapshot)
         cached["delivery"] = "build_snapshot"
-        return cached, max(60, int(CACHE_TTL_SECONDS - snapshot_age))
-    if snapshot is not None and not force_refresh and snapshot_age is not None \
+        return cached, ttl_capped_by_epoch(int(CACHE_TTL_SECONDS - snapshot_age), cached.get("epoch_utc",""), current)
+    if epoch_usable and not force_refresh and snapshot_age is not None \
             and 0 <= snapshot_age < CACHE_TTL_SECONDS:
         cached = dict(snapshot)
         cached["delivery"] = "build_snapshot"
-        remaining = max(60, int(CACHE_TTL_SECONDS - snapshot_age))
-        return cached, remaining
+        remaining = int(CACHE_TTL_SECONDS - snapshot_age)
+        return cached, ttl_capped_by_epoch(remaining, cached.get("epoch_utc",""), current)
     blocked_until = gate.next_allowed(key, current)
     if blocked_until is not None:
         if snapshot is None:
@@ -204,10 +227,15 @@ def get_live_omm(
                 error_class="local_rate_limit", next_allowed_utc=blocked_until)
         fallback = dict(snapshot)
         fallback["delivery"] = "build_snapshot_stale"
-        fallback["warning"] = "Aguardando o ciclo de atualização da CelesTrak; exibindo o último snapshot válido."
-        return fallback, STALE_FALLBACK_TTL_SECONDS
+        fallback["warning"] = "Não foi possível obter elementos recentes da CelesTrak (aguardando o ciclo de atualização); snapshot antigo identificado, posição indisponível se época >72 h."
+        return fallback, ttl_capped_by_epoch(STALE_FALLBACK_TTL_SECONDS, fallback.get("epoch_utc",""), current)
     try:
         payload = fetcher(now=current)
+        if not isinstance(payload, dict) or not epoch_is_usable(payload.get("epoch_utc",""), current):
+            raise LiveOmmUnavailable("Elementos recebidos com época inutilizável; rejeitados.", error_class="invalid_payload")
+        if epoch_usable and parse_utc(payload["epoch_utc"]) < parse_utc(snapshot["epoch_utc"]):
+            cached = dict(snapshot); cached["delivery"] = "build_snapshot"
+            return cached, ttl_capped_by_epoch(STALE_FALLBACK_TTL_SECONDS, cached.get("epoch_utc",""), current)
         gate.record_success(key, current)
         if persist_snapshot:
             try:
@@ -217,7 +245,7 @@ def get_live_omm(
                 temporary_path.replace(snapshot_path)
             except OSError:
                 pass
-        return payload, CACHE_TTL_SECONDS
+        return payload, ttl_capped_by_epoch(CACHE_TTL_SECONDS, payload.get("epoch_utc",""), current)
     except LiveOmmUnavailable as exc:
         if getattr(exc, "error_class", None) != "local_rate_limit":
             from datetime import timedelta as _td
@@ -230,4 +258,4 @@ def get_live_omm(
         fallback = dict(snapshot)
         fallback["delivery"] = "build_snapshot_stale"
         fallback["warning"] = str(exc)
-        return fallback, STALE_FALLBACK_TTL_SECONDS
+        return fallback, ttl_capped_by_epoch(STALE_FALLBACK_TTL_SECONDS, fallback.get("epoch_utc",""), current)

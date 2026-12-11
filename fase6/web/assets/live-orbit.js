@@ -152,11 +152,17 @@ import { classifyElementAge, normalizeLongitude, splitAtAntimeridian } from './l
   }
 
   async function readJson(path, options = {}) {
-    const response = await fetch(path, {
-      cache: 'default',
-      headers: {Accept: 'application/json'},
-      ...options
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    let response;
+    try {
+      response = await fetch(path, {
+        cache: 'default',
+        headers: {Accept: 'application/json'},
+        signal: controller.signal,
+        ...options
+      });
+    } finally { clearTimeout(timer); }
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || `Falha HTTP ${response.status}.`);
     return payload;
@@ -183,14 +189,25 @@ import { classifyElementAge, normalizeLongitude, splitAtAntimeridian } from './l
         try {
           // Atualizar a visualização relê a URL canônica (cache HTTP/CDN);
           // transferência CelesTrak é controlada no servidor pelo gate de 2 h.
-          payload = validatePayload(await readJson('/api/live/omm'));
+          payload = validatePayload(await readJson('/api/live/omm', manual ? {cache: 'reload'} : {}));
         } catch (apiError) {
           payload = validatePayload(await readJson('/data/live_omm_snapshot.json'));
           payload.delivery = 'build_snapshot_stale';
           payload.warning = apiError.message;
         }
-        satrec = json2satrec(payload.elements);
-        if (satrec.error) throw new Error(`O OMM não pôde ser inicializado pelo SGP4 (código ${satrec.error}).`);
+        const epochMs = new Date(payload.epoch_utc).getTime();
+        const fetchedMs = new Date(payload.fetched_at_utc).getTime();
+        const ageSeconds = (Date.now() - epochMs) / 1000;
+        if (!Number.isFinite(epochMs) || !Number.isFinite(fetchedMs) || classifyElementAge(ageSeconds, payload.delivery) === 'invalid') {
+          throw new Error('Época dos elementos inválida ou futura; resposta rejeitada sem substituir os dados carregados.');
+        }
+        if (ommPayload && epochMs < new Date(ommPayload.epoch_utc).getTime()
+            && classifyElementAge((Date.now() - new Date(ommPayload.epoch_utc).getTime()) / 1000, ommPayload.delivery) !== 'unavailable') {
+          throw new Error('Resposta com época mais antiga que a carregada; mantendo os elementos atuais.');
+        }
+        const nextSatrec = json2satrec(payload.elements);
+        if (nextSatrec.error) throw new Error(`O OMM não pôde ser inicializado pelo SGP4 (código ${nextSatrec.error}).`);
+        satrec = nextSatrec;
         ommPayload = payload;
         updateElementStatus();
         if (active) {
