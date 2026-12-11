@@ -761,9 +761,9 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
     }
     async function start() {
       try {
-        let response = await fetch('/api/dataset', {cache:'no-store'});
+        let response = await fetch('/api/dataset', {cache:'default'});
         if (!response.ok) {
-          response = await fetch('/data/passes.json', {cache:'no-store'});
+          response = await fetch('/data/passes.json', {cache:'default'});
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
         }
         data = await response.json();

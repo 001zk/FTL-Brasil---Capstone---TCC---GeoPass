@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 import server
 from scripts import build_dataset
+from scripts.celestrak import TransferGate
 from scripts.vercel_build import copy_web_assets
 
 
@@ -49,13 +50,37 @@ class VercelAssetBuildTests(unittest.TestCase):
 
 class VercelFilesystemTests(unittest.TestCase):
     def test_omm_fetch_returns_fresh_data_if_runtime_cannot_write_cache(self):
-        records = [{'NORAD_CAT_ID': '25544', 'OBJECT_NAME': 'ISS (ZARYA)'}]
+        csv_body = (
+            'OBJECT_NAME,OBJECT_ID,EPOCH,MEAN_MOTION,ECCENTRICITY,INCLINATION,'
+            'RA_OF_ASC_NODE,ARG_OF_PERICENTER,MEAN_ANOMALY,EPHEMERIS_TYPE,'
+            'CLASSIFICATION_TYPE,NORAD_CAT_ID,ELEMENT_SET_NO,REV_AT_EPOCH,'
+            'BSTAR,MEAN_MOTION_DOT,MEAN_MOTION_DDOT\n'
+            'ISS (ZARYA),1998-067A,2026-12-10T00:00:00,15.5,0.001,51.6,'
+            '10,20,30,0,U,25544,999,1,0.0001,0.0001,0\n'
+        ).encode('utf-8')
+
+        class CsvResponse(FakeResponse):
+            headers = {}
+            status = 200
+            def __init__(self, payload):
+                super().__init__(payload)
+                self._rest = csv_body
+            def read(self, amt=-1):
+                if amt is None or amt < 0:
+                    body, self._rest = self._rest, b''
+                    return body
+                body, self._rest = self._rest[:amt], self._rest[amt:]
+                return body
+
         config = {'celestrak_group': 'STATIONS', 'cache_hours': 12}
-        with patch.object(build_dataset, 'urlopen', return_value=FakeResponse(records)), \
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(build_dataset, 'CACHE_PATH', Path(tmp) / 'source_omm.json'), \
              patch.object(build_dataset.tempfile, 'NamedTemporaryFile', side_effect=PermissionError('read-only')):
-            returned, source = build_dataset.fetch_omm(config, refresh=True)
-        self.assertEqual(returned, records)
+            returned, source = build_dataset.fetch_omm(config, refresh=True, gate=TransferGate(), opener=lambda request, timeout=None: CsvResponse(None))
+        self.assertEqual(returned[0]['NORAD_CAT_ID'], 25544)
+        self.assertEqual(returned[0]['OBJECT_NAME'], 'ISS (ZARYA)')
         self.assertIn('GROUP=STATIONS', source)
+        self.assertIn('FORMAT=CSV', source)
 
     def test_geocode_returns_results_if_runtime_cannot_write_cache(self):
         rows = [{

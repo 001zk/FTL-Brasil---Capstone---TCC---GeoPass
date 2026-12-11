@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 import server
 from scripts import build_dataset
+from scripts.celestrak import TransferGate
 from scripts.freshness import classify_freshness, freshness_notice, summarize_freshness
 
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
@@ -68,15 +69,31 @@ class FreshnessTests(unittest.TestCase):
             cache.write_text(json.dumps([record]), encoding="utf-8")
             old = (NOW - timedelta(days=3)).timestamp()
             os.utime(cache, (old, old))
-            fresh = [dict(record)]
+            csv_body = (
+                'OBJECT_NAME,OBJECT_ID,EPOCH,MEAN_MOTION,ECCENTRICITY,INCLINATION,'
+                'RA_OF_ASC_NODE,ARG_OF_PERICENTER,MEAN_ANOMALY,EPHEMERIS_TYPE,'
+                'CLASSIFICATION_TYPE,NORAD_CAT_ID,ELEMENT_SET_NO,REV_AT_EPOCH,'
+                'BSTAR,MEAN_MOTION_DOT,MEAN_MOTION_DDOT\n'
+                f"ISS (ZARYA),1998-067A,{record['EPOCH']},15.5,0.001,51.6,"
+                '10,20,30,0,U,25544,999,1,0.0001,0.0001,0\n'
+            ).encode()
             class Resp:
+                headers = {}
+                status = 200
                 def __enter__(self): return self
                 def __exit__(self, *a): return False
-                def read(self): return json.dumps(fresh).encode()
-            with patch.object(build_dataset, "CACHE_PATH", cache), \
-                 patch.object(build_dataset, "urlopen", return_value=Resp()):
+                _rest = csv_body
+                def read(self, amt=-1):
+                    if amt is None or amt < 0:
+                        body, self._rest = self._rest, b""
+                        return body
+                    body, self._rest = self._rest[:amt], self._rest[amt:]
+                    return body
+            with patch.object(build_dataset, "CACHE_PATH", cache):
                 records, source = build_dataset.fetch_omm(
-                    {"cache_hours": 12, "celestrak_group": "STATIONS"})
+                    {"cache_hours": 12, "celestrak_group": "STATIONS"},
+                    opener=lambda request, timeout=None: Resp(),
+                    gate=TransferGate())
         self.assertNotIn("cache local", source)
         self.assertEqual(classify_freshness(records[0]["EPOCH"], NOW)["status"], "recent")
 

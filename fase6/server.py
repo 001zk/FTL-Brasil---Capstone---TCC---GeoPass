@@ -42,8 +42,14 @@ app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024
 _geocode_lock = threading.Lock()
 _last_geocode_request = 0.0
 _pass_cache: dict[str, tuple[float, dict]] = {}
-_dataset_cache: tuple[float, dict] | None = None
-DATASET_CACHE_TTL_SECONDS = 15 * 60
+# (instante monotônico, payload, é_fallback)
+_dataset_cache: tuple[float, dict, bool] | None = None
+DATASET_CACHE_TTL_SECONDS = 2 * 60 * 60  # ciclo de atualização GP da CelesTrak
+# Fallback (snapshot anterior por gate/cooldown, erro do provedor ou
+# contingência local) fica pouco tempo em cache: 300 s permitem voltar
+# ao dado atualizado logo após a recuperação, sem martelar a origem
+# (o gate de 2 h continua limitando transferências de qualquer forma).
+DATASET_FALLBACK_CACHE_TTL_SECONDS = 300
 
 
 class GeocodeValidationError(ValueError):
@@ -303,7 +309,9 @@ def live_omm():
         payload, ttl = get_live_omm(
             snapshot_path,
             persist_snapshot=os.environ.get("VERCEL") != "1",
-            force_refresh=request.args.get("refresh") == "1",
+            # refresh=1 atualiza a visualização relendo a URL canônica;
+            # não força transferência nem fura o ciclo do provedor.
+            force_refresh=False,
         )
         response = jsonify(payload)
         response.headers["Cache-Control"] = f"public, s-maxage={min(max(ttl, 60), 21600)}, stale-while-revalidate=3600"
@@ -331,35 +339,66 @@ def _read_dataset_fallback() -> dict:
     raise RuntimeError("Não há dataset publicado para usar como fallback.")
 
 
+def _is_dataset_fallback(result: dict) -> bool:
+    """Fallback = snapshot anterior servido por contingência.
+
+    Caracteriza fallback: data_delivery "build_snapshot_stale"
+    (dataset publicado anterior) ou data_source indicando snapshot
+    anterior por gate/cooldown/erro do provedor ("... (fallback: ...)").
+    Cache local dentro do ciclo de 2 h NÃO é fallback: é o snapshot
+    vigente do ciclo e mantém o TTL normal.
+    """
+    if result.get("data_delivery") == "build_snapshot_stale":
+        return True
+    return "fallback" in str(result.get("data_source", "")).lower()
+
+
+def _dataset_cache_control(is_fallback: bool) -> str:
+    if is_fallback:
+        return f"public, s-maxage={DATASET_FALLBACK_CACHE_TTL_SECONDS}"
+    return "public, s-maxage=7200, stale-while-revalidate=3600"
+
+
 @app.get("/api/dataset")
 def dataset():
-    """Calcula um dataset novo sem depender de um commit para atualizar a órbita.
+    """Dataset com transferência CelesTrak limitada a 1x/2 h por conjunto.
 
-    O resultado fica apenas em memória por 15 minutos. Em Vercel, instâncias novas
-    baixam novamente os OMM da CelesTrak; se a fonte falhar, o último dataset
-    publicado continua disponível e é marcado como contingência.
+    Cache em memória da instância + CDN compartilhada reduzem
+    transferências entre instâncias serverless; refresh=1 NÃO ignora
+    o ciclo do provedor. Resposta atualizada/cache do ciclo: TTL de
+    2 h. Resposta de fallback (snapshot anterior por contingência):
+    TTL curto de 300 s na CDN e na memória, para não reter dado velho
+    após a recuperação do provedor. Sem storage compartilhado no
+    projeto, a garantia entre instâncias depende da CDN — limitação
+    documentada (classificação B).
     """
     global _dataset_cache
     now = time.monotonic()
-    force_refresh = request.args.get("refresh") == "1"
-    if _dataset_cache and not force_refresh and now - _dataset_cache[0] < DATASET_CACHE_TTL_SECONDS:
-        response = jsonify(_dataset_cache[1])
-        response.headers["Cache-Control"] = "no-store"
-        return response
+    if _dataset_cache:
+        cached_at, cached_result, cached_fallback = _dataset_cache
+        ttl = (DATASET_FALLBACK_CACHE_TTL_SECONDS if cached_fallback
+               else DATASET_CACHE_TTL_SECONDS)
+        if now - cached_at < ttl:
+            response = jsonify(cached_result)
+            response.headers["Cache-Control"] = _dataset_cache_control(cached_fallback)
+            return response
     try:
-        result = build(refresh=True)
-        result = dict(result)
-        result["data_delivery"] = "live"
-        result["source_fetched_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        _dataset_cache = (now, result)
+        result = dict(build(refresh=True))
+        result.setdefault("data_delivery", "live")
+        if result["data_delivery"] == "live":
+            result["source_fetched_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        elif _is_dataset_fallback(result):
+            result["warning"] = "Exibindo o último snapshot orbital válido; aguardando o ciclo de atualização da CelesTrak."
     except Exception as exc:
         app.logger.warning("Dataset dinâmico indisponível: %s", exc)
         try:
             result = _read_dataset_fallback()
         except RuntimeError:
             return jsonify({"error": "Dados orbitais indisponíveis no momento.", "code": "dataset_unavailable"}), 503
+    is_fallback = _is_dataset_fallback(result)
+    _dataset_cache = (now, result, is_fallback)
     response = jsonify(result)
-    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = _dataset_cache_control(is_fallback)
     return response
 
 @app.get("/")
