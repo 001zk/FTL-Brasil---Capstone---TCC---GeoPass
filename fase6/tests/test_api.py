@@ -132,12 +132,34 @@ class GeoPassApiTests(unittest.TestCase):
 
 
     def test_live_omm_endpoint_serves_iss_snapshot_with_cache(self):
-        response = self.client.get('/api/live/omm')
+        # B4: isolar a rota do fetcher real e do snapshot versionado.
+        # A rota usa server.get_live_omm (importado em server.py); o mock
+        # nesse namespace impede qualquer acesso à CelesTrak e qualquer
+        # escrita em fase6/data/live_omm_snapshot.json.
+        synthetic_payload = {
+            'satellite': {'name': 'ISS (ZARYA)', 'object_id': '1998-067A', 'norad_id': '25544'},
+            'source': 'CelesTrak GP · OMM CSV',
+            'fetched_at_utc': '2026-12-10T00:00:00Z',
+            'epoch_utc': '2026-12-09T23:00:00Z',
+            'delivery': 'build_snapshot',
+            'elements': {'OBJECT_NAME': 'ISS (ZARYA)', 'NORAD_CAT_ID': 25544,
+                         'EPOCH': '2026-12-09T23:00:00.000000'},
+        }
+        with patch.object(server, 'get_live_omm',
+                          return_value=(synthetic_payload, 3600)) as get_live_omm_mock, \
+             patch('scripts.live_orbit.fetch_live_omm',
+                   side_effect=AssertionError('fetcher real da CelesTrak chamado no teste')) as fetcher_mock:
+            response = self.client.get('/api/live/omm')
+            repeated = self.client.get('/api/live/omm')
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
         self.assertEqual(payload['satellite']['norad_id'], '25544')
         self.assertIn(payload['delivery'], {'build_snapshot', 'live', 'build_snapshot_stale'})
         self.assertIn('s-maxage=', response.headers.get('Cache-Control', ''))
+        self.assertEqual(repeated.status_code, 200)
+        self.assertEqual(repeated.get_json()['satellite']['norad_id'], '25544')
+        self.assertEqual(get_live_omm_mock.call_count, 2)
+        fetcher_mock.assert_not_called()
 
     def test_dataset_endpoint_refreshes_from_source_and_marks_live(self):
         dataset = {

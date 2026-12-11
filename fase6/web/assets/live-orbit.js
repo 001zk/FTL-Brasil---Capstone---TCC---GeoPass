@@ -153,7 +153,7 @@ import { classifyElementAge, normalizeLongitude, splitAtAntimeridian } from './l
 
   async function readJson(path, options = {}) {
     const response = await fetch(path, {
-      cache: 'no-store',
+      cache: 'default',
       headers: {Accept: 'application/json'},
       ...options
     });
@@ -181,7 +181,9 @@ import { classifyElementAge, normalizeLongitude, splitAtAntimeridian } from './l
       try {
         let payload;
         try {
-          payload = validatePayload(await readJson(manual ? '/api/live/omm?refresh=1' : '/api/live/omm'));
+          // Atualizar a visualização relê a URL canônica (cache HTTP/CDN);
+          // transferência CelesTrak é controlada no servidor pelo gate de 2 h.
+          payload = validatePayload(await readJson('/api/live/omm'));
         } catch (apiError) {
           payload = validatePayload(await readJson('/data/live_omm_snapshot.json'));
           payload.delivery = 'build_snapshot_stale';

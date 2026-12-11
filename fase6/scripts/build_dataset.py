@@ -11,10 +11,11 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 from skyfield.api import EarthSatellite, load, wgs84
 
+from celestrak import GATE, STATIONS_GATE_KEY, CelestrakError, fetch_omm_csv
+from freshness import freshness_notice, satellite_freshness, summarize_freshness
 from geopass_core import group_event_indices
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,33 +39,110 @@ def read_config() -> dict:
     return config
 
 
-def fetch_omm(config: dict, refresh: bool = False) -> tuple[list[dict], str]:
-    cache_hours = float(config.get("cache_hours", 12))
-    if CACHE_PATH.exists() and not refresh:
-        age = datetime.now(timezone.utc).timestamp() - CACHE_PATH.stat().st_mtime
-        if age < cache_hours * 3600:
-            records = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
-            if isinstance(records, list) and records:
-                return records, f"cache local ({age / 3600:.1f} h)"
+def _snapshot_meta_path(cache_path: Path) -> Path:
+    return cache_path.with_name(f"{cache_path.stem}.meta.json")
 
-    query = urlencode({"GROUP": config["celestrak_group"].upper(), "FORMAT": "JSON"})
+
+def _read_snapshot(cache_path: Path) -> tuple[list[dict] | None, dict]:
+    records = None
+    try:
+        value = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(value, list) and value:
+            records = value
+    except (OSError, json.JSONDecodeError):
+        records = None
+    meta: dict = {}
+    try:
+        loaded = json.loads(_snapshot_meta_path(cache_path).read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            meta = loaded
+    except (OSError, json.JSONDecodeError):
+        meta = {}
+    return records, meta
+
+
+def _parse_meta_time(value: object) -> datetime | None:
+    try:
+        result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result.astimezone(timezone.utc)
+
+
+def fetch_omm(config: dict, refresh: bool = False, *, now: datetime | None = None,
+              opener=None, gate=None, cache_path: Path | None = None) -> tuple[list[dict], str]:
+    """Snapshot STATIONS com no máximo 1 transferência CelesTrak / 2 h.
+
+    refresh=True NÃO ignora o ciclo de atualização do provedor: dentro
+    das 2 h desde a última transferência bem-sucedida (ou durante a
+    parada após falha), serve o último snapshot válido identificado.
+    Falha de transferência preserva e serve o snapshot anterior.
+    """
+    cache_path = cache_path or CACHE_PATH
+    gate = gate or GATE
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    key = STATIONS_GATE_KEY
+    snapshot, meta = _read_snapshot(cache_path)
+    last_success = _parse_meta_time(meta.get("last_success_utc"))
+    if last_success is None and snapshot is not None:
+        # Snapshot legado sem metadados: mtime aproxima a transferência.
+        try:
+            last_success = datetime.fromtimestamp(cache_path.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            last_success = None
+    gate.seed(key, last_success_utc=last_success,
+              next_allowed_utc=_parse_meta_time(meta.get("next_allowed_utc")))
+
+    if snapshot is not None and last_success is not None:
+        age_hours = (current - last_success).total_seconds() / 3600
+        cache_hours = float(config.get("cache_hours", 12))
+        if age_hours < 2:
+            return snapshot, f"cache local ({age_hours:.1f} h; ciclo CelesTrak de 2 h)"
+        if not refresh and age_hours < cache_hours:
+            return snapshot, f"cache local ({age_hours:.1f} h)"
+
+    query = urlencode({"GROUP": config["celestrak_group"].upper(), "FORMAT": "CSV"})
     url = f"{BASE_URL}?{query}"
-    request = Request(url, headers={"User-Agent": USER_AGENT})
-    with urlopen(request, timeout=30) as response:  # nosec B310 - URL fixa HTTPS da CelesTrak
-        records = json.loads(response.read().decode("utf-8"))
-    if not isinstance(records, list) or not records:
-        raise RuntimeError("A CelesTrak não retornou uma lista OMM válida.")
+    try:
+        records = fetch_omm_csv(url, key=key, user_agent=USER_AGENT,
+                                opener=opener, now=current, gate=gate)
+    except CelestrakError as exc:
+        try:  # persiste a parada sem tocar no snapshot válido
+            state = gate.state(key)
+            _snapshot_meta_path(cache_path).write_text(json.dumps({
+                "dataset": "STATIONS",
+                "last_success_utc": state.get("last_success_utc") or meta.get("last_success_utc"),
+                "next_allowed_utc": state.get("next_allowed_utc"),
+                "last_error_class": exc.error_class,
+                "source_url": url,
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        if snapshot is not None:
+            age = ""
+            if last_success is not None:
+                age = f" de {(current - last_success).total_seconds() / 3600:.1f} h atrás"
+            return snapshot, f"snapshot anterior{age} (fallback: {exc.error_class})"
+        raise RuntimeError(
+            "Dados orbitais indisponíveis: sem snapshot válido e a CelesTrak "
+            f"não pôde ser consultada ({exc.error_class})."
+        ) from exc
 
     temp_name = None
     try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=DATA_DIR, delete=False) as tmp:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=cache_path.parent, delete=False) as tmp:
             json.dump(records, tmp, ensure_ascii=False, indent=2)
             temp_name = tmp.name
-        Path(temp_name).replace(CACHE_PATH)
+        Path(temp_name).replace(cache_path)
+        state = gate.state(key)
+        _snapshot_meta_path(cache_path).write_text(json.dumps({
+            "dataset": "STATIONS",
+            "last_success_utc": state.get("last_success_utc"),
+            "next_allowed_utc": state.get("next_allowed_utc"),
+            "source_url": url,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
-                                                                             
-                                                                       
         if temp_name:
             try:
                 Path(temp_name).unlink(missing_ok=True)
@@ -161,10 +239,13 @@ def build(refresh: bool = False) -> dict:
     for satellite in satellites:
         sat_id = str(satellite.model.satnum)
         name = satellite.name or f"NORAD {sat_id}"
+        fresh = satellite_freshness(sat_id, name, satellite.epoch.utc_datetime(), now=start)
         satellite_meta.append({
             "id": sat_id,
             "name": name,
             "epoch_utc": utc_iso(satellite.epoch),
+            "element_age_hours": fresh["age_hours"],
+            "element_freshness": fresh["status"],
         })
         tracks.append({
             "satellite_id": sat_id,
@@ -181,11 +262,15 @@ def build(refresh: bool = False) -> dict:
             ))
 
     all_passes.sort(key=lambda item: (item["location_id"], item["start_utc"]))
+    summary = summarize_freshness([
+        {"status": m["element_freshness"], "age_hours": m["element_age_hours"]}
+        for m in satellite_meta])
     return {
         "project": "GeoPass",
         "generated_at_utc": start.isoformat().replace("+00:00", "Z"),
         "window_end_utc": end.isoformat().replace("+00:00", "Z"),
         "data_source": source_used,
+        "data_delivery": "live" if source_used.startswith("http") else "snapshot",
         "celestrak_group": config["celestrak_group"],
         "min_elevation_deg": min_elevation,
         "track_step_minutes": track_step,
@@ -194,7 +279,8 @@ def build(refresh: bool = False) -> dict:
         "passes": all_passes,
         "tracks": tracks,
         "warnings": warnings,
-        "notice": "Passagem geométrica calculada; não é garantia de visibilidade a olho nu.",
+        "freshness_summary": summary,
+        "notice": freshness_notice(summary),
     }
 
 

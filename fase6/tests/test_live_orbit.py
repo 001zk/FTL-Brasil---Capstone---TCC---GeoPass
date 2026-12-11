@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
+from scripts.celestrak import TransferGate
 from scripts.live_orbit import (
     CACHE_TTL_SECONDS,
     LiveOmmUnavailable,
@@ -68,21 +69,32 @@ class OmmCacheTests(unittest.TestCase):
             path = Path(tmp) / "snapshot.json"
             self._write_snapshot(path, now - timedelta(hours=1))
             fetcher = Mock(side_effect=AssertionError("não deveria consultar a origem"))
-            payload, ttl = get_live_omm(path, now=now, fetcher=fetcher)
+            payload, ttl = get_live_omm(path, now=now, fetcher=fetcher, gate=TransferGate())
         fetcher.assert_not_called()
         self.assertEqual(payload["delivery"], "build_snapshot")
         self.assertEqual(payload["elements"]["NORAD_CAT_ID"], RECORD["NORAD_CAT_ID"])
         self.assertGreater(ttl, 0)
         self.assertLessEqual(ttl, CACHE_TTL_SECONDS)
 
-    def test_force_refresh_bypasses_recent_build_snapshot(self):
+    def test_force_refresh_does_not_bypass_two_hour_cycle(self):
+        # Missão 06: refresh=1 não ignora o ciclo de 2 h da CelesTrak.
+        now = datetime(2026, 11, 12, 14, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            self._write_snapshot(path, now - timedelta(hours=1))
+            fetcher = Mock(side_effect=AssertionError("não deveria consultar a origem"))
+            payload, ttl = get_live_omm(path, now=now, fetcher=fetcher, force_refresh=True, gate=TransferGate())
+        fetcher.assert_not_called()
+        self.assertEqual(payload["delivery"], "build_snapshot")
+
+    def test_force_refresh_after_two_hour_cycle_fetches(self):
         now = datetime(2026, 11, 12, 14, 0, tzinfo=timezone.utc)
         fresh_payload = make_omm_payload(RECORD, fetched_at_utc=now, delivery="live")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "snapshot.json"
-            self._write_snapshot(path, now - timedelta(hours=1))
+            self._write_snapshot(path, now - timedelta(hours=3))
             fetcher = Mock(return_value=fresh_payload)
-            payload, ttl = get_live_omm(path, now=now, fetcher=fetcher, force_refresh=True)
+            payload, ttl = get_live_omm(path, now=now, fetcher=fetcher, force_refresh=True, gate=TransferGate())
         fetcher.assert_called_once()
         self.assertEqual(payload["delivery"], "live")
         self.assertEqual(ttl, CACHE_TTL_SECONDS)
@@ -93,7 +105,7 @@ class OmmCacheTests(unittest.TestCase):
             path = Path(tmp) / "snapshot.json"
             self._write_snapshot(path, now - timedelta(days=4))
             fetcher = Mock(side_effect=LiveOmmUnavailable("sem rede"))
-            payload, ttl = get_live_omm(path, now=now, fetcher=fetcher)
+            payload, ttl = get_live_omm(path, now=now, fetcher=fetcher, gate=TransferGate())
         self.assertEqual(payload["delivery"], "build_snapshot_stale")
         self.assertIn("sem rede", payload["warning"])
         self.assertEqual(ttl, CACHE_TTL_SECONDS)
@@ -106,7 +118,7 @@ class OmmCacheTests(unittest.TestCase):
             path = Path(tmp) / "snapshot.json"
             self._write_snapshot(path, now - timedelta(hours=8))
             fetcher = Mock(return_value=fresh_payload)
-            payload, ttl = get_live_omm(path, now=now, fetcher=fetcher, persist_snapshot=True)
+            payload, ttl = get_live_omm(path, now=now, fetcher=fetcher, persist_snapshot=True, gate=TransferGate())
             stored = json.loads(path.read_text(encoding="utf-8"))
         fetcher.assert_called_once()
         self.assertEqual(payload["delivery"], "live")
@@ -118,7 +130,7 @@ class OmmCacheTests(unittest.TestCase):
             path = Path(tmp) / "missing.json"
             fetcher = Mock(side_effect=LiveOmmUnavailable("indisponível"))
             with self.assertRaises(LiveOmmUnavailable):
-                get_live_omm(path, now=datetime.now(timezone.utc), fetcher=fetcher)
+                get_live_omm(path, now=datetime.now(timezone.utc), fetcher=fetcher, gate=TransferGate())
 
 
 class SatelliteJsParityTests(unittest.TestCase):

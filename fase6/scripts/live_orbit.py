@@ -4,14 +4,17 @@ import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+
+try:
+    from celestrak import GATE, ISS_GATE_KEY, CelestrakError, fetch_omm_csv
+except ImportError:  # importado como scripts.live_orbit
+    from scripts.celestrak import GATE, ISS_GATE_KEY, CelestrakError, fetch_omm_csv
 
 NORAD_ID = "25544"
-SOURCE_NAME = "CelesTrak GP · OMM JSON"
+SOURCE_NAME = "CelesTrak GP · OMM CSV"
 SOURCE_BASE_URL = "https://celestrak.org/NORAD/elements/gp.php"
-SOURCE_URL = f"{SOURCE_BASE_URL}?{urlencode({'CATNR': NORAD_ID, 'FORMAT': 'JSON'})}"
+SOURCE_URL = f"{SOURCE_BASE_URL}?{urlencode({'CATNR': NORAD_ID, 'FORMAT': 'CSV'})}"
 USER_AGENT = "GeoPass-Student-Prototype/1.0 (educational project)"
 CACHE_TTL_SECONDS = 6 * 60 * 60
 STALE_FALLBACK_TTL_SECONDS = 6 * 60 * 60
@@ -31,6 +34,12 @@ REQUIRED_NUMERIC_FIELDS = (
 
 class LiveOmmUnavailable(RuntimeError):
     """Raised when neither a valid source response nor a usable snapshot exists."""
+
+    def __init__(self, message: str, *, error_class: str = "unavailable",
+                 next_allowed_utc=None):
+        super().__init__(message)
+        self.error_class = error_class
+        self.next_allowed_utc = next_allowed_utc
 
 
 def parse_utc(value: str) -> datetime:
@@ -130,28 +139,29 @@ def read_snapshot(path: Path) -> dict | None:
         return None
 
 
-def fetch_live_omm(now: datetime | None = None) -> dict:
-    query = urlencode({"CATNR": NORAD_ID, "FORMAT": "JSON"})
+def fetch_live_omm(now: datetime | None = None, *, opener=None, gate=None,
+                   gate_key: str = ISS_GATE_KEY) -> dict:
+    """Uma transferência CATNR=25544 em CSV+gzip, sob o gate de 2 h."""
+    query = urlencode({"CATNR": NORAD_ID, "FORMAT": "CSV"})
     url = f"{SOURCE_BASE_URL}?{query}"
-    request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     try:
-        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:  # nosec B310 - URL fixa HTTPS da CelesTrak
-            if getattr(response, "status", 200) != 200:
-                raise LiveOmmUnavailable("A fonte orbital retornou um estado HTTP inesperado.")
-            body = json.loads(response.read().decode("utf-8"))
-    except LiveOmmUnavailable:
-        raise
-    except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise LiveOmmUnavailable("A fonte orbital CelesTrak não respondeu com dados OMM válidos.") from exc
-    if not isinstance(body, list):
-        raise LiveOmmUnavailable("A resposta da CelesTrak não contém uma lista OMM.")
-    record = next((item for item in body if isinstance(item, dict) and str(item.get("NORAD_CAT_ID", "")) == NORAD_ID), None)
+        body = fetch_omm_csv(url, key=gate_key, user_agent=USER_AGENT,
+                             timeout=REQUEST_TIMEOUT_SECONDS,
+                             opener=opener, now=now, gate=gate)
+    except CelestrakError as exc:
+        raise LiveOmmUnavailable(
+            "A fonte orbital CelesTrak não respondeu com dados OMM válidos.",
+            error_class=exc.error_class, next_allowed_utc=exc.next_allowed_utc,
+        ) from exc
+    record = next((item for item in body if str(item.get("NORAD_CAT_ID", "")) == NORAD_ID), None)
     if record is None:
-        raise LiveOmmUnavailable("A resposta OMM não contém a ISS (NORAD 25544).")
+        raise LiveOmmUnavailable("A resposta OMM não contém a ISS (NORAD 25544).",
+                                 error_class="invalid_payload")
     try:
         return make_omm_payload(record, source=SOURCE_NAME, fetched_at_utc=now or datetime.now(timezone.utc), delivery="live")
     except ValueError as exc:
-        raise LiveOmmUnavailable("O registro recebido da CelesTrak falhou na validação OMM.") from exc
+        raise LiveOmmUnavailable("O registro recebido da CelesTrak falhou na validação OMM.",
+                                 error_class="invalid_payload") from exc
 
 
 def get_live_omm(
@@ -161,21 +171,44 @@ def get_live_omm(
     fetcher=fetch_live_omm,
     persist_snapshot: bool = False,
     force_refresh: bool = False,
+    gate=None,
 ) -> tuple[dict, int]:
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    gate = gate or GATE
+    key = ISS_GATE_KEY
     snapshot = read_snapshot(snapshot_path)
-    if snapshot is not None and not force_refresh:
+    snapshot_age = None
+    if snapshot is not None:
         try:
-            age_seconds = (current - parse_utc(snapshot["fetched_at_utc"])).total_seconds()
+            snapshot_age = (current - parse_utc(snapshot["fetched_at_utc"])).total_seconds()
         except (TypeError, ValueError):
-            age_seconds = float("inf")
-        if 0 <= age_seconds < CACHE_TTL_SECONDS:
-            cached = dict(snapshot)
-            cached["delivery"] = "build_snapshot"
-            remaining = max(60, int(CACHE_TTL_SECONDS - age_seconds))
-            return cached, remaining
+            snapshot_age = None
+        if snapshot_age is not None and snapshot_age >= 0:
+            gate.seed(key, last_success_utc=parse_utc(snapshot["fetched_at_utc"]))
+    # refresh=1 não ignora o ciclo de 2 h do provedor.
+    if snapshot is not None and snapshot_age is not None and 0 <= snapshot_age < 2 * 3600:
+        cached = dict(snapshot)
+        cached["delivery"] = "build_snapshot"
+        return cached, max(60, int(CACHE_TTL_SECONDS - snapshot_age))
+    if snapshot is not None and not force_refresh and snapshot_age is not None \
+            and 0 <= snapshot_age < CACHE_TTL_SECONDS:
+        cached = dict(snapshot)
+        cached["delivery"] = "build_snapshot"
+        remaining = max(60, int(CACHE_TTL_SECONDS - snapshot_age))
+        return cached, remaining
+    blocked_until = gate.next_allowed(key, current)
+    if blocked_until is not None:
+        if snapshot is None:
+            raise LiveOmmUnavailable(
+                "Consulta à CelesTrak aguardando o ciclo de atualização.",
+                error_class="local_rate_limit", next_allowed_utc=blocked_until)
+        fallback = dict(snapshot)
+        fallback["delivery"] = "build_snapshot_stale"
+        fallback["warning"] = "Aguardando o ciclo de atualização da CelesTrak; exibindo o último snapshot válido."
+        return fallback, STALE_FALLBACK_TTL_SECONDS
     try:
         payload = fetcher(now=current)
+        gate.record_success(key, current)
         if persist_snapshot:
             try:
                 snapshot_path.parent.mkdir(parents=True, exist_ok=True)
@@ -186,6 +219,12 @@ def get_live_omm(
                 pass
         return payload, CACHE_TTL_SECONDS
     except LiveOmmUnavailable as exc:
+        if getattr(exc, "error_class", None) != "local_rate_limit":
+            from datetime import timedelta as _td
+            cooldown = _td(minutes=15) if exc.error_class in (
+                "server_busy", "timeout", "dns", "connection_closed", "network",
+                "invalid_payload", "unavailable") else _td(hours=2)
+            gate.record_failure(key, current, exc.error_class, cooldown)
         if snapshot is None:
             raise
         fallback = dict(snapshot)
