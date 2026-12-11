@@ -36,7 +36,6 @@ Foi essa pergunta que eu tentei deixar fácil de responder. O GeoPass pega os el
 
 Um cuidado que faço questão de deixar escrito: passagem aqui é geométrica. Quer dizer que o satélite passa do limite de elevação configurado para aquele observador. Só isso. Não garante que dê para ver a olho nu, porque aí entram iluminação do satélite, céu nublado, prédio na frente e por aí vai.
 
-
 <p align="center">
 <img src="fase6/docs/images/rep-passagem.svg" alt="Curva de elevação de uma passagem" width="720">
 </p>
@@ -82,7 +81,6 @@ flowchart TD
 ```
 
 <p align="center"><em>Ilustração do ciclo de frescor (recente, envelhecido, antigo/bloqueado), gerada a partir das regras do modelo. Também não é telemetria.</em></p>
-
 
 <p align="center">
 <img src="fase6/docs/images/rep-frescor.svg" alt="Faixas de frescor dos elementos" width="720">
@@ -260,7 +258,6 @@ Algumas contas que dá para derivar desses números, válidas só para esse cen�
 - O build de ~3,5 s para 17 satélites dá **~0,2 s por satélite** no ambiente local onde eu medi.
 - E ~1,08 MB divididos por 17 dão uns **64 KB por satélite** na saída gerada.
 
-
 <p align="center">
 <img src="fase6/docs/images/rep-e2.svg" alt="Consistência entre vias SGP4 no E2" width="720">
 </p>
@@ -299,10 +296,6 @@ Prefiro listar isso aqui do que deixar alguém descobrir sozinho:
 O que o GeoPass mostra, no fim, é que dá para juntar numa interface WebGIS em português, centrada no observador, dados orbitais públicos (OMM da CelesTrak), propagação SGP4 no servidor com Skyfield e no navegador com satellite.js, busca geográfica e mapa interativo. E dá para fazer isso tratando o frescor do dado como parte do problema, não como detalhe: cada satélite é classificado pela época real dos elementos, dado antigo é sinalizado ou bloqueado, e estimativa, simulação, passagem geométrica e visibilidade a olho nu são tratados como coisas distintas, porque são.
 
 Nos números: as 163 passagens calculadas por vias independentes de implementação do mesmo modelo SGP4 concordaram com p95 de diferença de horários de até 2 s. Consistência computacional, de novo, não precisão física. O build do dataset custou cerca de 3,5 s no ambiente local medido.
-
-Os limites também são parte do resultado, e eu não quero escondê-los atrás dos números bons. Não há garantia de precisão física nem de visibilidade a olho nu. O limite de 72 horas do Ao Vivo é uma política operacional minha, ainda sem fundamentação empírica própria. A proteção de frequência ao provedor não é global entre instâncias. A recuperação da ISS em produção está em diagnóstico. Não fiz estudo com usuários, então não posso afirmar impacto educacional. E o repositório segue sem licença formal.
-
-O que eu faria a seguir, nessa ordem mais ou menos: definir a licença do repositório, fechar o diagnóstico e a recuperação automática dos elementos da ISS em produção, coletar elementos ao longo do tempo para fundamentar empiricamente a política de idade, e só depois, com aprovação ética, avaliar a ferramenta com usuários de verdade.
 
 ## Documentação da Fase 6
 
