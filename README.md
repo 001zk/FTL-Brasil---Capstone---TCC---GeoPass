@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="fase6/docs/images/geopass-orbita.gif" alt="Animação ilustrativa de órbita propagada por SGP4 sobre o mapa" width="720">
+  <img src="fase6/docs/images/geopass-orbita.svg" alt="Animação ilustrativa de órbita propagada por SGP4 sobre o mapa" width="720">
 </p>
 <p align="center"><em>Animação feita a partir do modelo de propagação SGP4. Não é telemetria e não é imagem real do satélite.</em></p>
 
@@ -38,7 +38,7 @@ Um cuidado que faço questão de deixar escrito: passagem aqui é geométrica. Q
 
 
 <p align="center">
-<img src="fase6/docs/images/rep-passagem.png" alt="Curva de elevação de uma passagem" width="720">
+<img src="fase6/docs/images/rep-passagem.svg" alt="Curva de elevação de uma passagem" width="720">
 </p>
 <p align="center"><em>Uma passagem, do jeito que o GeoPass a enxerga: geometria acima de 10° de elevação. Curva ilustrativa — visibilidade a olho nu depende de céu, luz e horizonte.</em></p>
 
@@ -85,7 +85,7 @@ flowchart TD
 
 
 <p align="center">
-<img src="fase6/docs/images/rep-frescor.png" alt="Faixas de frescor dos elementos" width="720">
+<img src="fase6/docs/images/rep-frescor.svg" alt="Faixas de frescor dos elementos" width="720">
 </p>
 <p align="center"><em>As três faixas de idade desde a época. Os limiares são escolha de desenho minha, não uma constante da natureza.</em></p>
 
@@ -262,12 +262,12 @@ Algumas contas que dá para derivar desses números, válidas só para esse cen�
 
 
 <p align="center">
-<img src="fase6/docs/images/rep-e2.png" alt="Consistência entre vias SGP4 no E2" width="720">
+<img src="fase6/docs/images/rep-e2.svg" alt="Consistência entre vias SGP4 no E2" width="720">
 </p>
 <p align="center"><em>E2 em um olhar: três vias de cálculo do mesmo modelo concordando. Consistência computacional, não precisão contra o céu real.</em></p>
 
 <p align="center">
-<img src="fase6/docs/images/rep-e3.png" alt="Degradação medida no E3" width="720">
+<img src="fase6/docs/images/rep-e3.svg" alt="Degradação medida no E3" width="720">
 </p>
 <p align="center"><em>E3: o erro ao propagar elementos velhos não cresce de forma comportada — foi isso que me convenceu a tratar os 72 h como política, não como física.</em></p>
 
