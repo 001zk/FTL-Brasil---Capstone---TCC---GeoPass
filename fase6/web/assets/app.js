@@ -538,6 +538,18 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
       button.dataset.passIndex = String(selectedPassIndex);
       button.disabled = !esp32Port || serialBusy;
     }
+    function freshnessSuffix(pass) {
+      const labels = {recent:'elementos recentes', aging:'elementos envelhecidos',
+        old:'elementos antigos — estimativa degradada', unknown:'idade não verificável',
+        invalid:'época inválida/futura'};
+      let age = Number(pass.element_age_hours);
+      if (!Number.isFinite(age) && pass.epoch_utc) {
+        age = (Date.now() - Date.parse(pass.epoch_utc)) / 3600000;
+      }
+      const label = labels[pass.element_freshness] || (Number.isFinite(age)
+        ? (age <= 24 ? labels.recent : age <= 72 ? labels.aging : labels.old) : labels.unknown);
+      return Number.isFinite(age) ? ` · ${label} (${age.toFixed(1)} h)` : ` · ${label}`;
+    }
     function updatePassDetail() {
       const pass = visiblePasses[selectedPassIndex];
       if (!pass) return clearPassViews('Selecione uma passagem para ver os detalhes.');
@@ -554,7 +566,8 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
       byId('passDetailAzimuth').textContent = `${Number(pass.azimuth_at_peak_deg).toFixed(1)}°`;
       byId('passDetailThreshold').textContent = activePassThreshold != null && Number.isFinite(Number(activePassThreshold))
         ? `${Number(activePassThreshold).toFixed(1)}°` : '—';
-      byId('passDetailEpoch').textContent = pass.epoch_utc ? dateText(pass.epoch_utc, 'UTC') + ' UTC' : '—';
+      byId('passDetailEpoch').textContent = pass.epoch_utc
+        ? dateText(pass.epoch_utc, 'UTC') + ' UTC' + freshnessSuffix(pass) : 'época não verificável';
       byId('passDetailSend').dataset.passIndex = String(selectedPassIndex);
       byId('passDetailSend').disabled = !esp32Port || serialBusy;
       document.querySelectorAll('[data-pass-row]').forEach(row => {
@@ -654,7 +667,7 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
         customPasses = result;
         customPasses.location.timezone = byId('timeZoneSelect').value;
         render();
-        setBusy(false, `Pronto: ${result.passes.length} passagem(ns) calculada(s) para ${result.location.name}.`);
+        setBusy(false, `Pronto: ${result.passes.length} passagem(ns) calculada(s) para ${result.location.name}. ${result.notice || ''}`);
       } catch (error) {
         customPasses = null;
         render();
@@ -702,7 +715,11 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
           method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({query})
         });
         const result = await parseJsonResponse(response);
-        if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        if (!response.ok) {
+          const error = new Error(result.error || `HTTP ${response.status}`);
+          error.status = response.status;
+          throw error;
+        }
         const results = result.results || [];
         const select = byId('searchResults');
         if (!results.length) {
@@ -716,6 +733,13 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
         byId('useSearchResult').disabled = false;
         setBusy(false, `${results.length} resultado(s). Escolha um e clique em “Calcular neste local”.`);
       } catch (error) {
+        // Erro de validação (400) é do usuário: repetir no Nominatim só
+        // gastaria a cota pública (1 req/s por aplicação) sem corrigir nada.
+        if (error.status === 400) {
+          byId('searchResults').innerHTML = '<option value="">Consulta inválida</option>';
+          setBusy(false, error.message);
+          return;
+        }
         try {
           const results = await searchNominatimFallback(query);
           const select = byId('searchResults');
@@ -728,7 +752,7 @@ import {nearestPoint, partitionByTime, splitAtAntimeridian} from './trajectory.m
           select.disabled = false;
           window.geoPassSearchResults = results;
           byId('useSearchResult').disabled = false;
-          setBusy(false, `${results.length} resultado(s). Busca em modo de contingência.`);
+          setBusy(false, `${results.length} resultado(s). Busca em modo de contingência. © OpenStreetMap contributors`);
         } catch (fallbackError) {
           byId('searchResults').innerHTML = '<option value="">Busca indisponível</option>';
           setBusy(false, 'Busca indisponível no momento. Tente nome + estado/país.');

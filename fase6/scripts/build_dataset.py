@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 from skyfield.api import EarthSatellite, load, wgs84
 
+from freshness import freshness_notice, satellite_freshness, summarize_freshness
 from geopass_core import group_event_indices
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,10 +162,13 @@ def build(refresh: bool = False) -> dict:
     for satellite in satellites:
         sat_id = str(satellite.model.satnum)
         name = satellite.name or f"NORAD {sat_id}"
+        fresh = satellite_freshness(sat_id, name, satellite.epoch.utc_datetime(), now=start)
         satellite_meta.append({
             "id": sat_id,
             "name": name,
             "epoch_utc": utc_iso(satellite.epoch),
+            "element_age_hours": fresh["age_hours"],
+            "element_freshness": fresh["status"],
         })
         tracks.append({
             "satellite_id": sat_id,
@@ -181,6 +185,9 @@ def build(refresh: bool = False) -> dict:
             ))
 
     all_passes.sort(key=lambda item: (item["location_id"], item["start_utc"]))
+    summary = summarize_freshness([
+        {"status": m["element_freshness"], "age_hours": m["element_age_hours"]}
+        for m in satellite_meta])
     return {
         "project": "GeoPass",
         "generated_at_utc": start.isoformat().replace("+00:00", "Z"),
@@ -194,7 +201,8 @@ def build(refresh: bool = False) -> dict:
         "passes": all_passes,
         "tracks": tracks,
         "warnings": warnings,
-        "notice": "Passagem geométrica calculada; não é garantia de visibilidade a olho nu.",
+        "freshness_summary": summary,
+        "notice": freshness_notice(summary),
     }
 
 

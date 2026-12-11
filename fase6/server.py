@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -30,6 +31,7 @@ from scripts.build_dataset import (
     read_config,
 )
 from scripts.esp32_serial import build_next_pass_line, validate_ack_line
+from scripts.freshness import freshness_notice, satellite_freshness, summarize_freshness
 from scripts.live_orbit import LiveOmmUnavailable, get_live_omm
 
 GEOCODE_CACHE_PATH = DATA_DIR / "geocode_cache.json"
@@ -42,6 +44,18 @@ _last_geocode_request = 0.0
 _pass_cache: dict[str, tuple[float, dict]] = {}
 _dataset_cache: tuple[float, dict] | None = None
 DATASET_CACHE_TTL_SECONDS = 15 * 60
+
+
+class GeocodeValidationError(ValueError):
+    """Erro de entrada do usuário na busca de cidade (HTTP 400)."""
+
+
+class GeocodeProviderError(RuntimeError):
+    """Falha do provedor externo de geocodificação (HTTP 502/503/504)."""
+
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 @app.errorhandler(413)
@@ -154,9 +168,9 @@ def _load_geocode_cache() -> dict:
 
 def search_city(query: str) -> list[dict]:
                                                                                         
-    cleaned = " ".join(query.split())
+    cleaned = " ".join(str(query).split())
     if len(cleaned) < 2 or len(cleaned) > 120:
-        raise ValueError("Digite o nome de uma cidade ou local (2 a 120 caracteres).")
+        raise GeocodeValidationError("Digite o nome de uma cidade ou local (2 a 120 caracteres).")
     key = cleaned.casefold()
     cache = _load_geocode_cache()
     entry = cache.get(key)
@@ -179,12 +193,35 @@ def search_city(query: str) -> list[dict]:
             f"{NOMINATIM_URL}?{params}",
             headers={"User-Agent": APP_USER_AGENT, "Accept": "application/json"},
         )
-        with urlopen(req, timeout=15) as response:  # nosec B310 - URL fixa HTTPS do Nominatim
-            rows = json.loads(response.read().decode("utf-8"))
-        _last_geocode_request = time.monotonic()
+        try:
+            with urlopen(req, timeout=15) as response:  # nosec B310 - URL fixa HTTPS do Nominatim
+                raw = response.read()
+        except HTTPError as exc:
+            # 429/503 do provedor = serviço indisponível/limitado, não erro do usuário.
+            status = 503 if exc.code in (429, 503) else 502
+            raise GeocodeProviderError("Busca indisponível no momento.", status) from exc
+        except (TimeoutError, URLError) as exc:
+            is_timeout = isinstance(exc, TimeoutError) or isinstance(
+                getattr(exc, "reason", None), TimeoutError)
+            raise GeocodeProviderError(
+                "Busca indisponível no momento.", 504 if is_timeout else 502) from exc
+        finally:
+            _last_geocode_request = time.monotonic()
+        try:
+            rows = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            # JSONDecodeError é subclasse de ValueError: sem esta separação,
+            # HTML do provedor viraria "erro de validação" (400) com detalhe interno.
+            app.logger.warning("Nominatim retornou corpo não-JSON: %s", exc)
+            raise GeocodeProviderError("Busca indisponível no momento.", 502) from exc
+        if not isinstance(rows, list):
+            app.logger.warning("Nominatim retornou estrutura inesperada: %r", type(rows))
+            raise GeocodeProviderError("Busca indisponível no momento.", 502)
 
     results = []
     for row in rows[:5]:
+        if not isinstance(row, dict):
+            continue
         try:
             lat, lon = float(row["lat"]), float(row["lon"])
         except (KeyError, TypeError, ValueError):
@@ -349,8 +386,11 @@ def geocode():
         query = str(payload.get("query", ""))
         results = search_city(query)
         return jsonify({"results": results, "attribution": "© OpenStreetMap contributors"})
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
+    except GeocodeValidationError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_query"}), 400
+    except GeocodeProviderError as exc:
+        app.logger.warning("Falha do provedor de geocodificação: %s", exc.__cause__ or exc)
+        return jsonify({"error": str(exc), "code": "geocode_provider_unavailable"}), exc.status_code
     except Exception as exc:
         app.logger.exception("Falha na busca de cidade")
         return jsonify({"error": "Busca indisponível no momento."}), 502
@@ -381,13 +421,29 @@ def passes_for_location():
         except (ZoneInfoNotFoundError, ValueError):
             raise ValueError("Fuso horário inválido; escolha uma opção da lista.")
 
-        cache_key = json.dumps([round(lat, 5), round(lon, 5), sorted(set(selected_ids)), zone])
-        cached = _pass_cache.get(cache_key)
-        if cached and time.monotonic() - cached[0] < 180:
-            return jsonify(cached[1])
-
         config, ts, satellites = get_satellites(selected_ids)
         start = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        # Frescor pela época real de cada satélite (nunca pelo mtime do cache).
+        freshness = [
+            satellite_freshness(
+                getattr(getattr(sat, "model", None), "satnum", ""),
+                getattr(sat, "name", None),
+                sat.epoch.utc_datetime() if getattr(sat, "epoch", None) is not None else None,
+                now=start,
+            )
+            for sat in satellites
+        ]
+        # A época entra na chave: elementos atualizados invalidam o cache de 180 s.
+        epoch_fingerprint = sorted(
+            (item["satellite_id"], item["epoch_utc"]) for item in freshness)
+        cache_key = json.dumps([round(lat, 5), round(lon, 5), sorted(set(selected_ids)), zone,
+                                epoch_fingerprint])
+        # Sem época verificável não há como saber se os elementos mudaram:
+        # nesse caso o cache de passagens é ignorado.
+        cacheable = all(item["epoch_utc"] for item in freshness)
+        cached = _pass_cache.get(cache_key) if cacheable else None
+        if cached and time.monotonic() - cached[0] < 180:
+            return jsonify(cached[1])
         hours = min(max(int(config.get("interval_hours", 24)), 1), 48)
         end = start + timedelta(hours=hours)
         min_elevation = float(config.get("pass_min_elevation_deg", 10.0))
@@ -399,6 +455,22 @@ def passes_for_location():
                 sat, observer, ts, start, end, min_elevation, location
             ))
         found.sort(key=lambda item: item["start_utc"])
+        # Sem época no objeto (ex.: dublês de teste), usa a época da passagem.
+        by_id = {item["satellite_id"]: item for item in freshness}
+        for item in freshness:
+            if item["epoch_utc"] is None:
+                sample = next((f for f in found
+                               if str(f.get("satellite_id")) == item["satellite_id"]), None)
+                if sample and sample.get("epoch_utc"):
+                    item.update(satellite_freshness(
+                        item["satellite_id"], item["satellite_name"],
+                        sample["epoch_utc"], now=start))
+        for item in found:
+            info = by_id.get(str(item.get("satellite_id")))
+            if info:
+                item["element_age_hours"] = info["age_hours"]
+                item["element_freshness"] = info["status"]
+        summary = summarize_freshness(freshness)
         result = {
             "location": {**location, "timezone": zone},
             "generated_at_utc": start.isoformat().replace("+00:00", "Z"),
@@ -406,9 +478,12 @@ def passes_for_location():
             "min_elevation_deg": min_elevation,
             "satellite_count": len(satellites),
             "passes": found,
-            "notice": "Passagem geométrica calculada com elementos orbitais atuais; não é garantia de visibilidade a olho nu.",
+            "element_freshness": freshness,
+            "freshness_summary": summary,
+            "notice": freshness_notice(summary),
         }
-        _pass_cache[cache_key] = (time.monotonic(), result)
+        if cacheable:
+            _pass_cache[cache_key] = (time.monotonic(), result)
         return jsonify(result)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
