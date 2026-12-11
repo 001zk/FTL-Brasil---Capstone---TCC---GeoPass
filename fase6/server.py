@@ -301,6 +301,23 @@ def esp32_send():
 
 
 
+
+def _live_cache_control(ttl) -> str:
+    """Cache HTTP da ISS sem ultrapassar a validade restante da época.
+
+    ttl já vem limitado por ttl_capped_by_epoch(). Sem mínimo artificial
+    e sem stale-while-revalidate (que serviria resposta após s-maxage,
+    potencialmente além das 72 h): ttl<=0 não armazena; 1-300 s exato;
+    acima de 300 s, limitado ao máximo existente de 21600 s.
+    """
+    try:
+        ttl_int = int(ttl)
+    except (TypeError, ValueError):
+        return "no-store"
+    if ttl_int <= 0:
+        return "no-store"
+    return f"public, s-maxage={min(ttl_int, 21600)}"
+
 @app.get("/api/live/omm")
 def live_omm():
     """Entrega os elementos OMM da ISS com cache e fallback de snapshot."""
@@ -314,15 +331,17 @@ def live_omm():
             force_refresh=False,
         )
         response = jsonify(payload)
-        ttl_capped = min(max(ttl, 60), 21600)
-        swr = ", stale-while-revalidate=3600" if ttl_capped > 300 else ""
-        response.headers["Cache-Control"] = f"public, s-maxage={ttl_capped}{swr}"
+        response.headers["Cache-Control"] = _live_cache_control(ttl)
         return response
     except LiveOmmUnavailable as exc:
-        return jsonify({"error": str(exc), "code": "live_omm_unavailable"}), 503
+        response = jsonify({"error": str(exc), "code": "live_omm_unavailable"})
+        response.headers["Cache-Control"] = "no-store"
+        return response, 503
     except Exception as exc:
         app.logger.exception("Falha ao obter elementos OMM ao vivo")
-        return jsonify({"error": "Elementos orbitais indisponíveis no momento.", "code": "live_omm_error"}), 502
+        response = jsonify({"error": "Elementos orbitais indisponíveis no momento.", "code": "live_omm_error"})
+        response.headers["Cache-Control"] = "no-store"
+        return response, 502
 
 
 def _read_dataset_fallback() -> dict:

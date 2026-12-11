@@ -68,7 +68,8 @@ def epoch_is_usable(epoch_utc, now):
 
 def ttl_capped_by_epoch(ttl, epoch_utc, now):
     try: remaining = EPOCH_MAX_AGE_SECONDS - epoch_age_seconds(epoch_utc, now)
-    except Exception: return min(ttl, STALE_FALLBACK_TTL_SECONDS)
+    except Exception: return 0
+    # int() trunca em direção a zero: nunca arredonda a validade para cima.
     return max(0, min(int(ttl), int(remaining)))
 
 def validate_omm_record(record: object) -> dict:
@@ -211,12 +212,12 @@ def get_live_omm(
     if epoch_usable and snapshot_age is not None and 0 <= snapshot_age < 2 * 3600:
         cached = dict(snapshot)
         cached["delivery"] = "build_snapshot"
-        return cached, ttl_capped_by_epoch(max(60, int(CACHE_TTL_SECONDS - snapshot_age)), cached.get("epoch_utc",""), current)
+        return cached, ttl_capped_by_epoch(int(CACHE_TTL_SECONDS - snapshot_age), cached.get("epoch_utc",""), current)
     if epoch_usable and not force_refresh and snapshot_age is not None \
             and 0 <= snapshot_age < CACHE_TTL_SECONDS:
         cached = dict(snapshot)
         cached["delivery"] = "build_snapshot"
-        remaining = max(60, int(CACHE_TTL_SECONDS - snapshot_age))
+        remaining = int(CACHE_TTL_SECONDS - snapshot_age)
         return cached, ttl_capped_by_epoch(remaining, cached.get("epoch_utc",""), current)
     blocked_until = gate.next_allowed(key, current)
     if blocked_until is not None:
@@ -227,7 +228,7 @@ def get_live_omm(
         fallback = dict(snapshot)
         fallback["delivery"] = "build_snapshot_stale"
         fallback["warning"] = "Não foi possível obter elementos recentes da CelesTrak (aguardando o ciclo de atualização); snapshot antigo identificado, posição indisponível se época >72 h."
-        return fallback, STALE_FALLBACK_TTL_SECONDS
+        return fallback, ttl_capped_by_epoch(STALE_FALLBACK_TTL_SECONDS, fallback.get("epoch_utc",""), current)
     try:
         payload = fetcher(now=current)
         if not isinstance(payload, dict) or not epoch_is_usable(payload.get("epoch_utc",""), current):
@@ -257,4 +258,4 @@ def get_live_omm(
         fallback = dict(snapshot)
         fallback["delivery"] = "build_snapshot_stale"
         fallback["warning"] = str(exc)
-        return fallback, STALE_FALLBACK_TTL_SECONDS
+        return fallback, ttl_capped_by_epoch(STALE_FALLBACK_TTL_SECONDS, fallback.get("epoch_utc",""), current)
