@@ -314,7 +314,9 @@ def live_omm():
             force_refresh=False,
         )
         response = jsonify(payload)
-        response.headers["Cache-Control"] = f"public, s-maxage={min(max(ttl, 60), 21600)}, stale-while-revalidate=3600"
+        ttl_capped = min(max(ttl, 60), 21600)
+        swr = ", stale-while-revalidate=3600" if ttl_capped > 300 else ""
+        response.headers["Cache-Control"] = f"public, s-maxage={ttl_capped}{swr}"
         return response
     except LiveOmmUnavailable as exc:
         return jsonify({"error": str(exc), "code": "live_omm_unavailable"}), 503

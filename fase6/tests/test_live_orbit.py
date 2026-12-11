@@ -108,7 +108,7 @@ class OmmCacheTests(unittest.TestCase):
             payload, ttl = get_live_omm(path, now=now, fetcher=fetcher, gate=TransferGate())
         self.assertEqual(payload["delivery"], "build_snapshot_stale")
         self.assertIn("sem rede", payload["warning"])
-        self.assertEqual(ttl, CACHE_TTL_SECONDS)
+        self.assertEqual(ttl, 300)  # fallback stale: TTL curto (Missão 32)
         fetcher.assert_called_once()
 
     def test_successful_refresh_persists_only_when_explicitly_enabled(self):

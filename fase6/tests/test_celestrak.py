@@ -367,7 +367,7 @@ class UnifiedGateKeyTests(unittest.TestCase):
         self.assertNotIn("refresh=1", live)
         self.assertNotIn("no-store", live)
         self.assertNotIn("no-store", app)
-        self.assertIn("readJson('/api/live/omm')", live)
+        self.assertIn("readJson('/api/live/omm'", live)
         self.assertIn("fetch('/api/dataset'", app)
 
 
